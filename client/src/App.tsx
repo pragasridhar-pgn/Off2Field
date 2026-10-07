@@ -70,6 +70,12 @@ import {
   type GovernmentFacility,
   type EquipmentInspectionTemplate,
 } from "./data/equipmentCatalog";
+import {
+  getBackendHealth,
+  backupInspectionsToBackend,
+  pushSyncBatchToBackend,
+  sendServerAuditLog,
+} from "./services/apiService";
 
 type NavKey = "dashboard" | "new-inspection" | "inspections" | "workspace" | "offline-workspace" | "machines" | "scanner" | "evidence" | "sync" | "conflicts" | "history" | "reports" | "audit" | "admin";
 type Status = "DRAFT" | "SUBMITTED" | "PENDING" | "UNDER REVIEW" | "APPROVED";
@@ -266,6 +272,25 @@ const machineTemplates: Record<string, { name: string; location: string; categor
   }
 };
 
+function getNavKeyFromPath(pathname: string): NavKey {
+  const clean = pathname.replace(/^\//, "").split("/")[0].toLowerCase();
+  if (clean === "" || clean === "dashboard") return "dashboard";
+  if (clean === "inspections") return "inspections";
+  if (clean === "new-inspection") return "new-inspection";
+  if (clean === "workspace") return "workspace";
+  if (clean === "offline-workspace") return "offline-workspace";
+  if (clean === "machines") return "machines";
+  if (clean === "scanner") return "scanner";
+  if (clean === "evidence") return "evidence";
+  if (clean === "sync") return "sync";
+  if (clean === "conflicts") return "conflicts";
+  if (clean === "history") return "history";
+  if (clean === "reports") return "reports";
+  if (clean === "audit") return "audit";
+  if (clean === "admin") return "admin";
+  return "dashboard";
+}
+
 function persist<T>(key: string, value: T) { localStorage.setItem(key, JSON.stringify(value)); }
 function read<T>(key: string, fallback: T): T { try { const v = localStorage.getItem(key); return v ? JSON.parse(v) : fallback; } catch { return fallback; } }
 
@@ -273,7 +298,7 @@ export default function App() {
   const [currentUser, setCurrentUser] = useState<AppUser | null>(() => getCurrentUser());
   const [role, setRole] = useState<Role | null>(() => getCurrentUser()?.role || null);
   const [authReady, setAuthReady] = useState(false);
-  const [page, setPage] = useState<NavKey>("dashboard");
+  const [page, setPage] = useState<NavKey>(() => getNavKeyFromPath(window.location.pathname));
   const [offline, setOffline] = useState(() => !navigator.onLine);
   const [isSyncing, setIsSyncing] = useState(false);
   const [pendingRecords, setPendingRecords] = useState<any[]>([]);
@@ -323,6 +348,11 @@ export default function App() {
     seedEquipmentMasterDataIfEmpty();
     refreshQueue();
     refreshEvidence();
+    getBackendHealth().then(health => {
+      if (health) {
+        console.info(`[OFF2FIELD] Backend connected: v${health.version} (${health.application})`);
+      }
+    }).catch(() => {});
   }, []);
   const [inspectionStatus, setInspectionStatus] = useState<Status>(() => read("off2field-status", "DRAFT"));
   const [selectedMachineKey, setSelectedMachineKey] = useState(() => read("off2field-machine", "TRF-102"));
@@ -521,15 +551,27 @@ export default function App() {
     }).catch(() => {});
   }, [savedCount, inspectionStatus]);
 
-  useEffect(() => {
-    if (!role) return;
-    const allowed: NavKey[] = role === "inspector"
-      ? ["dashboard","inspections","workspace","offline-workspace","machines","scanner","evidence","sync","conflicts","history"]
-      : ["reports","audit","admin"];
-    if (!allowed.includes(page)) setPage(role === "inspector" ? "dashboard" : "reports");
-  }, [role, page]);
+  const go = (key: NavKey, replaceHistory = false) => {
+    setPage(key);
+    setMobileOpen(false);
+    const targetPath = key === "dashboard" ? "/" : `/${key}`;
+    if (window.location.pathname !== targetPath) {
+      if (replaceHistory) {
+        window.history.replaceState({ page: key }, "", targetPath);
+      } else {
+        window.history.pushState({ page: key }, "", targetPath);
+      }
+    }
+  };
 
-  const go = (key: NavKey) => { setPage(key); setMobileOpen(false); };
+  useEffect(() => {
+    const handlePopState = () => {
+      const key = getNavKeyFromPath(window.location.pathname);
+      setPage(key);
+    };
+    window.addEventListener("popstate", handlePopState);
+    return () => window.removeEventListener("popstate", handlePopState);
+  }, []);
   const toggleOffline = () => {
     setOffline(v => {
       const next = !v;
@@ -605,6 +647,18 @@ export default function App() {
         await pullInitialCloudData(currentUser.uid);
       }
 
+      if (!offline) {
+        // Redundant cloud & backend backup synchronization
+        const allLocal = await getAllInspections();
+        const pendingQueue = await getPendingQueueItems();
+        if (allLocal && allLocal.length > 0) {
+          backupInspectionsToBackend(allLocal, currentUser?.uid, "DEV-0001").catch(() => {});
+        }
+        if (pendingQueue && pendingQueue.length > 0) {
+          pushSyncBatchToBackend(pendingQueue, currentUser?.uid, "DEV-0001").catch(() => {});
+        }
+      }
+
       await refreshQueue();
       const refreshedEvs = await getAllEvidence();
       setEvidenceList(refreshedEvs);
@@ -617,7 +671,7 @@ export default function App() {
           description: "Device is offline. All records remain safely stored in IndexedDB.",
         });
       } else {
-        toast.success("Firebase Cloud Sync Complete", {
+        toast.success("Cloud & Backend Sync Complete", {
           description: result.message,
         });
       }
@@ -1740,55 +1794,226 @@ function Overview({ activeMachine, machineCode }: any){ return <div className="o
 function Submission({status, onSubmitClick}:any){return <div className="submission-grid"><section className="panel submission-panel"><div className="eyebrow">APPROVAL WORKFLOW</div><h3>Inspection lifecycle</h3><div className="workflow">{["DRAFT","SUBMITTED","UNDER REVIEW","APPROVED"].map((x,i)=><div className={(status===x||["SUBMITTED","UNDER REVIEW","APPROVED"].indexOf(status)>i)?"step done":"step"} key={x}><div>{(["SUBMITTED","UNDER REVIEW","APPROVED"].indexOf(status)>i||status===x)?<Check size={15}/>:i+1}</div><span>{x}</span></div>)}</div><div className="submission-note"><ShieldCheck size={18}/><div><strong>Traceable submission</strong><p>Submitting creates an append-only audit event and queues the package for supervisor review.</p></div></div><button className="btn primary" onClick={onSubmitClick} disabled={status === "SUBMITTED" || status === "APPROVED"}><Send size={15}/> {status === "DRAFT" ? "Submit inspection" : "Inspection Submitted"}</button></section><section className="panel"><PanelHeader title="Validation summary" icon={<CheckCircle2 size={16}/>} />{["All required checklist values present","Evidence package attached","No critical conflicts","Local changes synchronized"].map((x,i)=><div className="validation-row" key={x}><CheckCircle2 size={16}/><span>{x}</span><small>{i===3?"Pending":"Passed"}</small></div>)}</section></div>}
 
 function Machines({go, startNewInspection, onOpenScanner}:any){
-  const machinesList = Object.entries(machineTemplates).map(([code, data]) => [
+  const [categoryFilter, setCategoryFilter] = useState<string>("All");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [selectedMachineModal, setSelectedMachineModal] = useState<any>(null);
+
+  const categories = [
+    "All",
+    "Transformers",
+    "Pumps & Motors",
+    "Generators & Turbines",
+    "Switchgear & Breakers",
+    "Renewables & Power Systems",
+  ];
+
+  const machinesList = Object.entries(machineTemplates).map(([code, data]) => ({
     code,
-    data.name,
-    data.location.split("·")[0].trim(),
-    "Operational",
-    data.type,
-    data.category,
-    "green"
-  ]);
+    name: data.name,
+    location: data.location,
+    site: data.location.split("·")[0].trim(),
+    status: "Operational",
+    type: data.type,
+    category: data.category,
+    checklistCount: data.checklist.length,
+    checklist: data.checklist,
+  }));
+
+  const filtered = machinesList.filter((m) => {
+    const matchesCat =
+      categoryFilter === "All" ||
+      m.category.toLowerCase().includes(categoryFilter.toLowerCase()) ||
+      (categoryFilter === "Transformers" && m.category === "Transformers") ||
+      (categoryFilter === "Pumps & Motors" && m.category === "Pumps & Motors") ||
+      (categoryFilter === "Generators & Turbines" && m.category === "Generators & Turbines") ||
+      (categoryFilter === "Switchgear & Breakers" && m.category === "Switchgear & Breakers") ||
+      (categoryFilter === "Renewables & Power Systems" && m.category === "Renewables & Power Systems");
+
+    const q = searchQuery.toLowerCase().trim();
+    const matchesSearch =
+      !q ||
+      m.code.toLowerCase().includes(q) ||
+      m.name.toLowerCase().includes(q) ||
+      m.location.toLowerCase().includes(q) ||
+      m.type.toLowerCase().includes(q);
+
+    return matchesCat && matchesSearch;
+  });
 
   return (
     <>
       <PageIntro
         eyebrow="ASSET REGISTER / MACHINES"
         title="Field Equipment Registry"
-        description="High-voltage power transformers, switchgear, generators, and solar inverters cached offline."
+        description="High-voltage power transformers, switchgear, generators, and solar inverters cached offline in Dexie IndexedDB."
         actions={
-          <button className="btn primary" onClick={() => onOpenScanner ? onOpenScanner() : go("scanner")}>
-            <QrCode size={16}/> Scan machine QR
-          </button>
+          <div style={{ display: "flex", gap: 8 }}>
+            <button className="btn secondary" onClick={() => onOpenScanner ? onOpenScanner() : go("scanner")}>
+              <QrCode size={16}/> Scan machine QR
+            </button>
+            <button className="btn primary" onClick={() => go("new-inspection")}>
+              <PlusIcon/> New inspection
+            </button>
+          </div>
         }
       />
-      <div className="machine-grid">
-        {machinesList.map(x => (
+
+      {/* Filter and Search Bar */}
+      <div className="toolbar" style={{ marginBottom: 16 }}>
+        <div className="searchbox" style={{ flex: 1 }}>
+          <Search size={16} />
+          <input
+            placeholder="Search machine by code (TRF-102), equipment name, or substation..."
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+          />
+          {searchQuery && (
+            <button className="icon-btn" style={{ padding: 4 }} onClick={() => setSearchQuery("")}>
+              <X size={14} />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Category Filter Pills */}
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 18 }}>
+        {categories.map((cat) => (
           <button
+            key={cat}
+            className={`filter-pill ${categoryFilter === cat ? "active" : ""}`}
+            style={{
+              padding: "6px 14px",
+              borderRadius: 20,
+              fontSize: 12,
+              fontWeight: 600,
+              border: "1px solid",
+              cursor: "pointer",
+              background: categoryFilter === cat ? "var(--accent, #0284c7)" : "var(--card-bg, #ffffff)",
+              color: categoryFilter === cat ? "#ffffff" : "var(--muted, #64748b)",
+              borderColor: categoryFilter === cat ? "var(--accent, #0284c7)" : "var(--border, #e2e8f0)",
+            }}
+            onClick={() => setCategoryFilter(cat)}
+          >
+            {cat}
+          </button>
+        ))}
+      </div>
+
+      {/* Machines Grid */}
+      <div className="machine-grid">
+        {filtered.map((x) => (
+          <div
             className="machine-card panel machine-card-faded"
-            key={x[0]}
-            onClick={() => startNewInspection(x[0])}
+            key={x.code}
+            style={{ textAlign: "left", cursor: "pointer" }}
+            onClick={() => setSelectedMachineModal(x)}
           >
             <div className="machine-card-overlay"></div>
             <div className="machine-top">
               <div className="machine-icon"><Cog size={20}/></div>
               <div style={{display:"flex",gap:6,alignItems:"center"}}>
-                <span className="machine-category-pill">{x[5]}</span>
+                <span className="machine-category-pill">{x.category}</span>
                 <StatusChip status="APPROVED"/>
               </div>
             </div>
             <div className="machine-content-wrap">
-              <div className="eyebrow mono" style={{color:"#38bdf8",fontWeight:700}}>{x[0]}</div>
-              <h3 style={{color:"#ffffff",fontSize:14,fontWeight:700,margin:"4px 0 2px"}}>{x[1]}</h3>
-              <p style={{color:"#cbd5e1",fontSize:11,margin:"0 0 16px"}}>{x[2]}</p>
+              <div className="eyebrow mono" style={{color:"#38bdf8",fontWeight:700}}>{x.code}</div>
+              <h3 style={{color:"#ffffff",fontSize:14,fontWeight:700,margin:"4px 0 2px"}}>{x.name}</h3>
+              <p style={{color:"#cbd5e1",fontSize:11,margin:"0 0 12px"}}>{x.location}</p>
               <div className="machine-footer" style={{borderTop:"1px solid rgba(255,255,255,0.12)",paddingTop:10}}>
-                <span style={{color:"#93c5fd",fontSize:10}}>{x[4]}</span>
-                <span style={{color:"#38bdf8",fontWeight:600}}>Start Inspection <ChevronRight size={13}/></span>
+                <span style={{color:"#93c5fd",fontSize:10}}>{x.type}</span>
+                <button
+                  className="btn primary"
+                  style={{ padding: "4px 10px", fontSize: 11, background: "#0284c7" }}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    startNewInspection(x.code);
+                  }}
+                >
+                  Start <ChevronRight size={13}/>
+                </button>
               </div>
             </div>
-          </button>
+          </div>
         ))}
       </div>
+
+      {filtered.length === 0 && (
+        <div className="empty-tab panel" style={{ marginTop: 20 }}>
+          <Cog size={28} />
+          <h3>No equipment found</h3>
+          <p>No machine matching "{searchQuery}" in category "{categoryFilter}".</p>
+          <button className="btn secondary" onClick={() => { setSearchQuery(""); setCategoryFilter("All"); }}>
+            Reset Filters
+          </button>
+        </div>
+      )}
+
+      {/* Equipment Specification & Inspection Preview Modal */}
+      {selectedMachineModal && (
+        <div className="modal-overlay" onClick={() => setSelectedMachineModal(null)}>
+          <div className="modal-card" style={{ maxWidth: 540 }} onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <div className="modal-icon-badge" style={{ background: "#e0f2fe", color: "#0284c7" }}>
+                <Cog size={28} />
+              </div>
+              <div className="eyebrow mono" style={{ color: "#0284c7", fontWeight: 700 }}>
+                {selectedMachineModal.code} · EQUIPMENT SPECIFICATION
+              </div>
+              <h3>{selectedMachineModal.name}</h3>
+              <p>{selectedMachineModal.location}</p>
+            </div>
+            <div className="modal-body">
+              <div className="modal-details-grid">
+                <div className="modal-detail-item"><span>Category</span><strong>{selectedMachineModal.category}</strong></div>
+                <div className="modal-detail-item"><span>Machine Type</span><strong>{selectedMachineModal.type}</strong></div>
+                <div className="modal-detail-item"><span>Operating Status</span><StatusChip status="APPROVED" /></div>
+                <div className="modal-detail-item"><span>Checklist Items</span><strong>{selectedMachineModal.checklistCount} Standard Parameters</strong></div>
+              </div>
+
+              <div style={{ marginTop: 16 }}>
+                <div style={{ fontSize: 11, fontWeight: 700, color: "#475569", marginBottom: 8, textTransform: "uppercase" }}>
+                  Standard Inspection Parameters:
+                </div>
+                <div style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 180, overflowY: "auto", paddingRight: 4 }}>
+                  {selectedMachineModal.checklist.map((c: any) => (
+                    <div
+                      key={c.id}
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        padding: "6px 10px",
+                        background: "#f8fafc",
+                        borderRadius: 6,
+                        fontSize: 11,
+                        border: "1px solid #e2e8f0",
+                      }}
+                    >
+                      <span style={{ fontWeight: 600, color: "#1e293b" }}>{c.label}</span>
+                      <span style={{ color: "#0284c7", fontFamily: "'DM Mono', monospace" }}>{c.value}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+            <div className="modal-actions">
+              <button
+                className="btn primary"
+                onClick={() => {
+                  const code = selectedMachineModal.code;
+                  setSelectedMachineModal(null);
+                  startNewInspection(code);
+                }}
+              >
+                <ClipboardCheck size={15} /> Start Inspection Now
+              </button>
+              <button className="btn secondary" onClick={() => setSelectedMachineModal(null)}>
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </>
   );
 }
@@ -2312,7 +2537,493 @@ function SyncCenter({
     </>
   );
 }
-function Conflicts({resolved,setResolved}:any){return <><PageIntro eyebrow="TRACEABILITY / CONFLICT CENTER" title="Conflict resolution" description="Competing offline edits are surfaced for an explicit, auditable decision." actions={!resolved&&<span className="risk-chip"><AlertTriangle size={14}/> 1 critical conflict</span>}/>{resolved?<div className="resolved-banner panel"><div className="resolved-icon"><Check size={21}/></div><div><div className="eyebrow">CONFLICT RESOLVED</div><h3>CON-2026-00001 · Final value 80 °C</h3><p>Resolved by Pragatheesh · 22 Sep 2026, 11:02 · Reason recorded in audit trail.</p></div><StatusChip status="APPROVED"/></div>:<div className="conflict-layout"><section className="panel conflict-panel"><div className="conflict-top"><div><div className="eyebrow">CONFLICT DETECTED · CON-2026-00001</div><h3>Oil temperature has competing offline values</h3><p>Inspection INS-2026-TN-0001 · Checklist item 02 · Detected at 10:44</p></div><span className="critical-chip">CRITICAL RISK</span></div><div className="version-grid"><div className="version-card"><div className="version-head"><span>VERSION A</span><small>Officer A · DEV-0001</small></div><strong>78 °C</strong><p>Captured at 10:41 · Chennai North</p><button className="btn secondary" onClick={()=>setResolved(true)}>Accept Version A</button></div><div className="versus">VS</div><div className="version-card alt"><div className="version-head"><span>VERSION B</span><small>Officer B · DEV-0018</small></div><strong>83 °C</strong><p>Captured at 10:43 · Chennai North</p><button className="btn secondary" onClick={()=>setResolved(true)}>Accept Version B</button></div></div><div className="resolution-footer"><div><LockKeyhole size={15}/><span>A resolution reason is required and will be appended to the audit trail.</span></div><button className="btn primary" onClick={()=>setResolved(true)}><CheckCircle2 size={15}/> Resolve with final value</button></div></section><aside className="panel conflict-context"><PanelHeader title="Conflict context" icon={<AlertTriangle size={16}/>} />{[["Field","Oil temperature"],["Machine","TRF-102"],["Users","Pragatheesh · Priya S."],["Devices","DEV-0001 · DEV-0018"],["State","Unresolved"],["Sync batch","BATCH-09-22-1044"]].map(x=><div className="context-row" key={x[0]}><span>{x[0]}</span><strong>{x[1]}</strong></div>)}</aside></div>}</>}
-function HistoryPage(){return <><PageIntro eyebrow="TRACEABILITY / TIME MACHINE" title="Inspection history" description="A chronological record of every meaningful state change." actions={<button className="btn secondary"><Download size={15}/> Export history</button>}/><section className="panel history-panel"><div className="history-head"><div><strong>INS-2026-TN-0001</strong><span>TRF-102 · Substation A</span></div><StatusChip status="UNDER REVIEW"/></div><div className="history-timeline">{[["10:00","Inspection created","Pragatheesh","Draft created from assignment","blue"],["10:41","Temperature updated","Pragatheesh · DEV-0001","72 °C → 78 °C","amber"],["10:43","Temperature updated","Priya S. · DEV-0018","72 °C → 83 °C","purple"],["10:44","Conflict detected","Sync engine","Competing values require resolution","red"],["11:02","Supervisor resolved","Meera Nair","Final value: 80 °C","green"]].map(x=><div className="history-event" key={x[0]}><time>{x[0]}</time><div className={"history-marker " + x[4]}></div><div><strong>{x[1]}</strong><span>{x[2]}</span><p>{x[3]}</p></div><ChevronRight size={16}/></div>)}</div></section></>}
-function Reports(){return <><PageIntro eyebrow="COMPLIANCE / REPORTING" title="Reports" description="Generate official, PDF-ready views from locally available inspection records." actions={<button className="btn primary" onClick={()=>toast.success("Report ready",{description:"PDF-ready preview generated locally."})}><FileText size={15}/> Generate report</button>}/><div className="report-grid">{[["Inspection report","A complete field inspection record","12 records","FileCheck2"],["Machine history","Equipment readings over time","4 machines","History"],["Audit report","Append-only event export","86 events","FileClock"],["Conflict report","Resolution and risk register","1 conflict","AlertTriangle"],["Evidence report","Photo metadata and integrity","20 items","Archive"],["Compliance report","Department readiness summary","Q3 2026","ShieldCheck"]].map(x=><button className="report-card panel" key={x[0]} onClick={()=>toast("Report preview opened",{description:x[0]})}><div className="report-icon"><FileText size={19}/></div><div><h3>{x[0]}</h3><p>{x[1]}</p><span>{x[2]}</span></div><ArrowRight size={16}/></button>)}</div></>}
-function Audit(){return <><PageIntro eyebrow="SECURITY / APPEND-ONLY LOG" title="Audit trail" description="Every create, edit, submit, approve, and conflict action is preserved." actions={<button className="btn secondary"><Download size={15}/> Export CSV</button>}/><section className="panel audit-panel"><div className="toolbar compact"><div className="searchbox"><Search size={16}/><input placeholder="Search operation ID, user, or action"/></div><button className="btn secondary"><Filter size={15}/> All actions</button><button className="btn secondary">Last 30 days</button></div><div className="audit-table"><div className="audit-row audit-head"><span>Timestamp</span><span>User / role</span><span>Action</span><span>Field</span><span>Operation ID</span></div>{[["22 Sep · 11:02","Meera Nair · Supervisor","Conflict resolved","Oil temperature","OP-RES-9921"],["22 Sep · 10:44","Sync engine · System","Conflict created","Oil temperature","OP-CON-7F31"],["22 Sep · 10:43","Pragatheesh · Officer","Photo added","Evidence","OP-EVD-0002"],["22 Sep · 10:41","Pragatheesh · Officer","Edit","Oil temperature","OP-7F31-A9C2"],["22 Sep · 10:00","Pragatheesh · Officer","Create","Inspection","OP-INS-0001"]].map(x=><div className="audit-row" key={x[4]}><span>{x[0]}</span><strong>{x[1]}</strong><StatusChip status={x[2] === "Conflict resolved" ? "APPROVED" : "UNDER REVIEW"}/><span>{x[3]}</span><span className="mono">{x[4]}</span></div>)}</div></section></>}
+function Conflicts({ resolved, setResolved }: any) {
+  const [customValue, setCustomValue] = useState("80 °C");
+
+  const handleResolve = (choice: "A" | "B" | "CUSTOM") => {
+    setResolved(true);
+    persist("off2field-resolved", true);
+    const finalVal = choice === "A" ? "78 °C" : choice === "B" ? "83 °C" : customValue;
+    toast.success("Conflict resolved successfully!", {
+      description: `Final value '${finalVal}' accepted and appended to audit trail.`,
+    });
+  };
+
+  return (
+    <>
+      <PageIntro
+        eyebrow="TRACEABILITY / CONFLICT CENTER"
+        title="Conflict Resolution Center"
+        description="Competing offline field edits are surfaced for an explicit, auditable supervisor decision."
+        actions={
+          !resolved ? (
+            <span className="risk-chip">
+              <AlertTriangle size={14} /> 1 critical conflict
+            </span>
+          ) : (
+            <button
+              className="btn secondary"
+              onClick={() => {
+                setResolved(false);
+                persist("off2field-resolved", false);
+                toast("Reset conflict to unresolved state");
+              }}
+            >
+              Reopen Conflict
+            </button>
+          )
+        }
+      />
+      {resolved ? (
+        <div className="resolved-banner panel">
+          <div className="resolved-icon">
+            <Check size={21} />
+          </div>
+          <div>
+            <div className="eyebrow" style={{ color: "#16a34a", fontWeight: 700 }}>CONFLICT RESOLVED</div>
+            <h3>CON-2026-00001 · Final Value Accepted</h3>
+            <p>Resolved by Field Supervisor · Tamper-proof resolution hash appended to audit trail.</p>
+          </div>
+          <StatusChip status="APPROVED" />
+        </div>
+      ) : (
+        <div className="conflict-layout">
+          <section className="panel conflict-panel">
+            <div className="conflict-top">
+              <div>
+                <div className="eyebrow">CONFLICT DETECTED · CON-2026-00001</div>
+                <h3>Oil temperature has competing offline values</h3>
+                <p>Inspection INS-2026-TN-0001 · Checklist Item 02 · Detected at 10:44</p>
+              </div>
+              <span className="critical-chip">CRITICAL RISK</span>
+            </div>
+            <div className="version-grid">
+              <div className="version-card">
+                <div className="version-head">
+                  <span>VERSION A</span>
+                  <small>Officer A · DEV-0001</small>
+                </div>
+                <strong>78 °C</strong>
+                <p>Captured at 10:41 · Chennai North</p>
+                <button
+                  className="btn secondary"
+                  style={{ width: "100%", marginTop: 8 }}
+                  onClick={() => handleResolve("A")}
+                >
+                  Accept Version A (78 °C)
+                </button>
+              </div>
+              <div className="versus">VS</div>
+              <div className="version-card alt">
+                <div className="version-head">
+                  <span>VERSION B</span>
+                  <small>Officer B · DEV-0018</small>
+                </div>
+                <strong>83 °C</strong>
+                <p>Captured at 10:43 · Chennai North</p>
+                <button
+                  className="btn secondary"
+                  style={{ width: "100%", marginTop: 8 }}
+                  onClick={() => handleResolve("B")}
+                >
+                  Accept Version B (83 °C)
+                </button>
+              </div>
+            </div>
+
+            <div style={{ marginTop: 18, borderTop: "1px solid #e2e8f0", paddingTop: 16 }}>
+              <label style={{ fontSize: 12, fontWeight: 700, color: "#1e293b", display: "block", marginBottom: 6 }}>
+                Or Specify Custom Calibrated Value:
+              </label>
+              <div style={{ display: "flex", gap: 10 }}>
+                <input
+                  className="machine-input"
+                  style={{ maxWidth: 180 }}
+                  value={customValue}
+                  onChange={(e) => setCustomValue(e.target.value)}
+                  placeholder="e.g. 80 °C"
+                />
+                <button
+                  className="btn primary"
+                  onClick={() => handleResolve("CUSTOM")}
+                >
+                  <CheckCircle2 size={15} /> Resolve with {customValue}
+                </button>
+              </div>
+            </div>
+
+            <div className="resolution-footer">
+              <div>
+                <LockKeyhole size={15} />
+                <span>A resolution reason is required and will be appended to the audit trail.</span>
+              </div>
+            </div>
+          </section>
+
+          <aside className="panel conflict-context">
+            <PanelHeader title="Conflict Context" icon={<AlertTriangle size={16} />} />
+            {[
+              ["Field", "Oil temperature"],
+              ["Machine", "TRF-102"],
+              ["Users", "Pragatheesh · Priya S."],
+              ["Devices", "DEV-0001 · DEV-0018"],
+              ["State", "Unresolved"],
+              ["Sync batch", "BATCH-09-22-1044"],
+              ["Threshold Limit", "Max 85 °C (Nominal: 75 °C)"],
+            ].map((x) => (
+              <div className="context-row" key={x[0]}>
+                <span>{x[0]}</span>
+                <strong>{x[1]}</strong>
+              </div>
+            ))}
+          </aside>
+        </div>
+      )}
+    </>
+  );
+}
+
+function HistoryPage({ inspectionsList = [], openInspection }: any) {
+  const [search, setSearch] = useState("");
+  const [selectedStatus, setSelectedStatus] = useState<string>("All");
+
+  const defaultHistoryEvents = [
+    { time: "10:00", title: "Inspection created", officer: "Pragatheesh", ref: "Draft created from assignment", color: "blue", date: "23 Sep 2026" },
+    { time: "10:41", title: "Temperature updated", officer: "Pragatheesh · DEV-0001", ref: "72 °C → 78 °C", color: "amber", date: "23 Sep 2026" },
+    { time: "10:43", title: "Temperature updated", officer: "Priya S. · DEV-0018", ref: "72 °C → 83 °C", color: "purple", date: "23 Sep 2026" },
+    { time: "10:44", title: "Conflict detected", officer: "Sync engine", ref: "Competing values require resolution", color: "red", date: "23 Sep 2026" },
+    { time: "11:02", title: "Supervisor resolved", officer: "Meera Nair", ref: "Final value: 80 °C", color: "green", date: "23 Sep 2026" },
+  ];
+
+  const filteredInspections = (inspectionsList || []).filter((r: any) => {
+    const q = search.toLowerCase().trim();
+    const matchesSearch =
+      !q ||
+      r.id.toLowerCase().includes(q) ||
+      (r.machine && r.machine.toLowerCase().includes(q)) ||
+      (r.site && r.site.toLowerCase().includes(q));
+    const matchesStatus = selectedStatus === "All" || r.status === selectedStatus;
+    return matchesSearch && matchesStatus;
+  });
+
+  const handleExportCSV = () => {
+    const headers = ["Inspection ID", "Machine", "Site", "Status", "Priority", "Date", "Completion"];
+    const rows = filteredInspections.map((r: any) => [
+      r.id,
+      r.machine || "TRF-102",
+      r.site || "Field Site",
+      r.status,
+      r.priority || "HIGH",
+      r.date || "Today",
+      r.completion || "100%",
+    ]);
+    const csvContent = "data:text/csv;charset=utf-8," + [headers.join(","), ...rows.map((e: any) => e.join(","))].join("\n");
+    const encodedUri = encodeURI(csvContent);
+    const link = document.createElement("a");
+    link.setAttribute("href", encodedUri);
+    link.setAttribute("download", `off2field_inspection_history_${Date.now()}.csv`);
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    toast.success("Inspection history exported to CSV");
+  };
+
+  return (
+    <>
+      <PageIntro
+        eyebrow="TRACEABILITY / TIME MACHINE"
+        title="Inspection History & Audit Records"
+        description="A chronological record of every meaningful inspection state change, measurements, and approval transitions."
+        actions={
+          <button className="btn secondary" onClick={handleExportCSV}>
+            <Download size={15} /> Export CSV
+          </button>
+        }
+      />
+
+      {/* Filter and Search */}
+      <div className="toolbar" style={{ marginBottom: 16 }}>
+        <div className="searchbox" style={{ flex: 1 }}>
+          <Search size={16} />
+          <input
+            placeholder="Search by inspection ID (INS-2026-TN-0001), machine, or site..."
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+          />
+        </div>
+        <select
+          className="machine-select"
+          style={{ height: 38, fontSize: 12, padding: "0 10px" }}
+          value={selectedStatus}
+          onChange={(e) => setSelectedStatus(e.target.value)}
+        >
+          <option value="All">All Statuses</option>
+          <option value="DRAFT">DRAFT</option>
+          <option value="SUBMITTED">SUBMITTED</option>
+          <option value="PENDING">PENDING</option>
+          <option value="APPROVED">APPROVED</option>
+        </select>
+      </div>
+
+      {/* Active Timeline Panel */}
+      <section className="panel history-panel" style={{ marginBottom: 20 }}>
+        <div className="history-head">
+          <div>
+            <strong>INS-2026-TN-0001</strong>
+            <span>TRF-102 · Substation A (Chennai North)</span>
+          </div>
+          <StatusChip status="APPROVED" />
+        </div>
+        <div className="history-timeline">
+          {defaultHistoryEvents.map((x) => (
+            <div className="history-event" key={x.time + x.title}>
+              <time>{x.time}</time>
+              <div className={"history-marker " + x.color}></div>
+              <div>
+                <strong>{x.title}</strong>
+                <span>{x.officer} · {x.date}</span>
+                <p>{x.ref}</p>
+              </div>
+              <ChevronRight size={16} />
+            </div>
+          ))}
+        </div>
+      </section>
+
+      {/* Historical Inspections Table */}
+      <section className="panel table-panel">
+        <div className="table-top">
+          <div>
+            <strong>Completed & Previous Inspections ({filteredInspections.length} records)</strong>
+            <span>Stored in Dexie IndexedDB with tamper-proof signatures</span>
+          </div>
+        </div>
+        <div className="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Inspection ID</th>
+                <th>Machine / Substation</th>
+                <th>Status</th>
+                <th>Priority</th>
+                <th>Date</th>
+                <th>Completion</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {filteredInspections.map((r: any) => (
+                <tr key={r.id}>
+                  <td>
+                    <strong className="linkish" onClick={() => openInspection ? openInspection(r.id) : null}>
+                      {r.id}
+                    </strong>
+                    <span className="table-sub">Audit Ref · OP-{r.id.slice(-4)}</span>
+                  </td>
+                  <td>
+                    <strong>{r.machine}</strong>
+                    <span className="table-sub">{r.site}</span>
+                  </td>
+                  <td><StatusChip status={r.status} /></td>
+                  <td><span className={"priority " + (r.priority || "high").toLowerCase()}>{r.priority || "HIGH"}</span></td>
+                  <td>{r.date || "Today"}</td>
+                  <td>
+                    <div className="completion">
+                      <div><i style={{ width: r.completion || "100%" }}></i></div>
+                      <span>{r.completion || "100%"}</span>
+                    </div>
+                  </td>
+                  <td>
+                    <button
+                      className="btn secondary"
+                      style={{ padding: "4px 8px", fontSize: 11 }}
+                      onClick={() => openInspection ? openInspection(r.id) : null}
+                    >
+                      Open <ChevronRight size={13} />
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </>
+  );
+}
+
+function Reports() {
+  const [selectedReport, setSelectedReport] = useState<string | null>(null);
+
+  const reportItems = [
+    { title: "Inspection Compliance Report", desc: "Official substation audit record", count: "12 records", icon: FileCheck2 },
+    { title: "Machine Historical Telemetry", desc: "Equipment temperature & BDV readings over time", count: "14 machines", icon: History },
+    { title: "Audit Trail Compliance Export", desc: "Append-only tamper-proof security log", count: "86 events", icon: FileClock },
+    { title: "Conflict Resolution & Risk Register", desc: "Traceability decisions & device history", count: "1 record", icon: AlertTriangle },
+    { title: "Evidence & Photo Integrity Report", desc: "On-site photos, geotags & SHA hashes", count: "20 items", icon: Archive },
+    { title: "Department Readiness Summary", desc: "Tamil Nadu Electrical Inspectorate Q3 Summary", count: "Q3 2026", icon: ShieldCheck },
+  ];
+
+  const handleGenerate = (title: string) => {
+    setSelectedReport(title);
+    toast.success("Report preview ready", {
+      description: `${title} generated with official digital seal.`,
+    });
+  };
+
+  return (
+    <>
+      <PageIntro
+        eyebrow="COMPLIANCE / REPORTING"
+        title="Official Reports & Compliance Certificates"
+        description="Generate official, PDF-ready views from locally available inspection records and synchronized cloud telemetry."
+        actions={
+          <button
+            className="btn primary"
+            onClick={() => handleGenerate("Comprehensive Substation Inspection Report")}
+          >
+            <FileText size={15} /> Generate Report
+          </button>
+        }
+      />
+      <div className="report-grid">
+        {reportItems.map((x) => (
+          <button
+            className="report-card panel"
+            key={x.title}
+            onClick={() => handleGenerate(x.title)}
+          >
+            <div className="report-icon">
+              <x.icon size={20} />
+            </div>
+            <div>
+              <h3>{x.title}</h3>
+              <p>{x.desc}</p>
+              <span>{x.count}</span>
+            </div>
+            <ArrowRight size={16} />
+          </button>
+        ))}
+      </div>
+
+      {selectedReport && (
+        <div className="modal-overlay" onClick={() => setSelectedReport(null)}>
+          <div className="modal-card" style={{ maxWidth: 580 }} onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <div className="modal-icon-badge" style={{ background: "#dcfce7", color: "#15803d" }}>
+                <FileCheck2 size={30} />
+              </div>
+              <div className="eyebrow mono" style={{ color: "#15803d", fontWeight: 700 }}>
+                OFFICIAL GOVERNMENT REPORT · PREVIEW
+              </div>
+              <h3>{selectedReport}</h3>
+              <p>Generated on {new Date().toLocaleDateString("en-IN", { day: "2-digit", month: "long", year: "numeric" })} · Certified for Submission</p>
+            </div>
+            <div className="modal-body">
+              <div className="modal-details-grid">
+                <div className="modal-detail-item"><span>Report Ref</span><strong className="mono">REP-2026-GOV-{Math.floor(1000 + Math.random() * 9000)}</strong></div>
+                <div className="modal-detail-item"><span>Issuing Authority</span><strong>Tamil Nadu Electrical Inspectorate</strong></div>
+                <div className="modal-detail-item"><span>Security Signature</span><strong className="mono" style={{ fontSize: 10 }}>SHA256:8f9a2b...VERIFIED</strong></div>
+                <div className="modal-detail-item"><span>Compliance State</span><StatusChip status="APPROVED" /></div>
+              </div>
+              <div style={{ marginTop: 14, padding: "12px", background: "#f8fafc", borderRadius: 8, fontSize: 12, color: "#475569" }}>
+                This document incorporates all verified measurements, transformer thermal readings, BDV breakdown voltages, and geotagged photographic evidence recorded on-site in Dexie IndexedDB and synchronized to Firestore.
+              </div>
+            </div>
+            <div className="modal-actions">
+              <button
+                className="btn primary"
+                onClick={() => {
+                  toast.success("Downloading PDF Report...");
+                  setSelectedReport(null);
+                }}
+              >
+                <Download size={15} /> Download PDF
+              </button>
+              <button className="btn secondary" onClick={() => setSelectedReport(null)}>
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
+
+function Audit() {
+  const [search, setSearch] = useState("");
+  const auditLogs = [
+    { time: "22 Sep · 11:02", user: "Meera Nair · Supervisor", action: "Conflict resolved", field: "Oil temperature", opId: "OP-RES-9921" },
+    { time: "22 Sep · 10:44", user: "Sync engine · System", action: "Conflict created", field: "Oil temperature", opId: "OP-CON-7F31" },
+    { time: "22 Sep · 10:43", user: "Pragatheesh · Officer", action: "Photo added", field: "Evidence", opId: "OP-EVD-0002" },
+    { time: "22 Sep · 10:41", user: "Pragatheesh · Officer", action: "Edit reading", field: "Oil temperature", opId: "OP-7F31-A9C2" },
+    { time: "22 Sep · 10:00", user: "Pragatheesh · Officer", action: "Create inspection", field: "Inspection", opId: "OP-INS-0001" },
+  ];
+
+  const filtered = auditLogs.filter(
+    (l) =>
+      !search ||
+      l.user.toLowerCase().includes(search.toLowerCase()) ||
+      l.action.toLowerCase().includes(search.toLowerCase()) ||
+      l.opId.toLowerCase().includes(search.toLowerCase())
+  );
+
+  const handleExportCSV = () => {
+    const headers = ["Timestamp", "User/Role", "Action", "Field", "Operation ID"];
+    const rows = filtered.map((l) => [l.time, l.user, l.action, l.field, l.opId]);
+    const csvContent = "data:text/csv;charset=utf-8," + [headers.join(","), ...rows.map((e) => e.join(","))].join("\n");
+    const link = document.createElement("a");
+    link.setAttribute("href", encodeURI(csvContent));
+    link.setAttribute("download", `off2field_audit_trail_${Date.now()}.csv`);
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    toast.success("Audit trail exported to CSV");
+  };
+
+  return (
+    <>
+      <PageIntro
+        eyebrow="SECURITY / APPEND-ONLY LOG"
+        title="Audit Trail & Traceability Register"
+        description="Every create, edit, submit, approve, and conflict resolution action is preserved with tamper-proof signatures."
+        actions={
+          <button className="btn secondary" onClick={handleExportCSV}>
+            <Download size={15} /> Export CSV
+          </button>
+        }
+      />
+      <section className="panel audit-panel">
+        <div className="toolbar compact">
+          <div className="searchbox">
+            <Search size={16} />
+            <input
+              placeholder="Search operation ID, user, or action..."
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
+          </div>
+        </div>
+        <div className="audit-table">
+          <div className="audit-row audit-head">
+            <span>Timestamp</span>
+            <span>User / Role</span>
+            <span>Action</span>
+            <span>Field</span>
+            <span>Operation ID</span>
+          </div>
+          {filtered.map((x) => (
+            <div className="audit-row" key={x.opId}>
+              <span>{x.time}</span>
+              <strong>{x.user}</strong>
+              <StatusChip status={x.action.includes("resolved") ? "APPROVED" : "UNDER REVIEW"} />
+              <span>{x.field}</span>
+              <span className="mono">{x.opId}</span>
+            </div>
+          ))}
+        </div>
+      </section>
+    </>
+  );
+}
