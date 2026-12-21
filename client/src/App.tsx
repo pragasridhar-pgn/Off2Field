@@ -76,6 +76,11 @@ import {
   pushSyncBatchToBackend,
   sendServerAuditLog,
 } from "./services/apiService";
+import {
+  syncSingleEvidenceToMongo,
+  syncPendingEvidenceToMongo,
+  removeEvidenceFromMongo,
+} from "./services/mongoImageSyncService";
 
 type NavKey = "dashboard" | "new-inspection" | "inspections" | "workspace" | "offline-workspace" | "machines" | "scanner" | "evidence" | "sync" | "conflicts" | "history" | "reports" | "audit" | "admin";
 type Status = "DRAFT" | "SUBMITTED" | "PENDING" | "UNDER REVIEW" | "APPROVED";
@@ -647,7 +652,14 @@ export default function App() {
         await pullInitialCloudData(currentUser.uid);
       }
 
+      let mongoUploadSummary = "";
       if (!offline) {
+        // Upload pending local Dexie evidence images to MongoDB GridFS ("inspectionImages")
+        const mongoRes = await syncPendingEvidenceToMongo(currentUser?.uid);
+        if (mongoRes.uploaded > 0) {
+          mongoUploadSummary = ` · ${mongoRes.uploaded} photo(s) synced to MongoDB GridFS`;
+        }
+
         // Redundant cloud & backend backup synchronization
         const allLocal = await getAllInspections();
         const pendingQueue = await getPendingQueueItems();
@@ -672,7 +684,7 @@ export default function App() {
         });
       } else {
         toast.success("Cloud & Backend Sync Complete", {
-          description: result.message,
+          description: `${result.message}${mongoUploadSummary}`,
         });
       }
     } catch (err: any) {
@@ -696,8 +708,20 @@ export default function App() {
         await retryQueueItem(itemId);
       }
       const res = await processSingleQueueItem(itemId);
+      let mongoSynced = false;
+      if (!offline && (item.operationType || "").toUpperCase().includes("EVIDENCE")) {
+        const mongoRes = await syncSingleEvidenceToMongo(item.entityId, currentUser?.uid);
+        mongoSynced = mongoRes.success && !mongoRes.skipped;
+      }
+
       if (res.success) {
-        toast.success(`${item.entityName || item.id} verified in local queue`);
+        toast.success(
+          mongoSynced
+            ? `${item.entityName || item.id} synced to Firebase & MongoDB GridFS`
+            : `${item.entityName || item.id} verified in local queue`
+        );
+      } else if (mongoSynced) {
+        toast.success(`${item.entityName || item.id} stored in MongoDB GridFS`);
       } else {
         toast.warning(`${item.entityName || item.id}: ${res.error || "Pending cloud adapter"}`);
       }
@@ -872,9 +896,21 @@ export default function App() {
         description: `${record.id} (${description}) stored offline.`
       });
 
-      // If online and authenticated with Firebase, immediately process sync queue
+      // If online and authenticated, immediately process sync queue (Firebase + MongoDB GridFS)
       if (!offline && currentUser && !currentUser.isOfflineUser) {
         syncPendingRecords();
+      } else if (!offline) {
+        syncSingleEvidenceToMongo(record.id, currentUser?.uid)
+          .then(async res => {
+            if (res.success && !res.skipped) {
+              const updatedEvs = await getAllEvidence();
+              setEvidenceList(updatedEvs);
+              toast.success("Evidence stored in MongoDB GridFS", {
+                description: `${record.id} uploaded to inspectionImages bucket.`,
+              });
+            }
+          })
+          .catch(() => {});
       }
     } catch (err: any) {
       console.error("Failed to save evidence:", err);
@@ -1126,7 +1162,7 @@ export default function App() {
         {page === "offline-workspace" && <OfflineWorkspace go={go} refreshQueue={refreshQueue} setInspectionsList={setInspectionsList} onOpenLiveCamera={() => setShowCameraModal(true)} onSubmitted={(newId: string) => { setActiveInspectionId(newId); setInspectionStatus("SUBMITTED"); setShowSubmittedModal(true); }} />}
         {page === "machines" && <Machines go={go} startNewInspection={startNewInspection} onOpenScanner={() => setShowQRScanner(true)}/>}
         {page === "scanner" && <Scanner go={go} startNewInspection={startNewInspection} onOpenLiveScanner={() => setShowQRScanner(true)}/>}
-        {page === "evidence" && <Evidence evidenceList={evidenceList} savedCount={savedCount} onCaptureEvidence={handleCaptureEvidence} onOpenLiveCamera={() => setShowCameraModal(true)} onDeleteEvidence={async (id: string) => { await deleteEvidenceLocally(id); const evs = await getAllEvidence(); setEvidenceList(evs); await refreshQueue(); toast("Evidence deleted from IndexedDB"); }} onSyncEvidence={async (item: any) => { const matchingQ = queueItems.find(q => q.entityId === item.id || q.payload?.id === item.id); if (matchingQ) { await syncSingleItem(matchingQ.id); } else if (item.queueItemId) { await syncSingleItem(item.queueItemId); } else { await syncPendingRecords(); } }} offline={offline}/>}
+        {page === "evidence" && <Evidence evidenceList={evidenceList} savedCount={savedCount} onCaptureEvidence={handleCaptureEvidence} onOpenLiveCamera={() => setShowCameraModal(true)} onDeleteEvidence={async (id: string) => { const existing = evidenceList.find(e => e.id === id); await deleteEvidenceLocally(id); if (!offline && (existing?.mongoFileId || existing?.mongoSyncStatus === "SYNCED")) { removeEvidenceFromMongo(id).catch(() => {}); } const evs = await getAllEvidence(); setEvidenceList(evs); await refreshQueue(); toast("Evidence deleted from IndexedDB"); }} onSyncEvidence={async (item: any) => { const matchingQ = queueItems.find(q => q.entityId === item.id || q.payload?.id === item.id); if (matchingQ) { await syncSingleItem(matchingQ.id); } else if (item.queueItemId) { await syncSingleItem(item.queueItemId); } else { await syncPendingRecords(); } }} offline={offline}/>}
         {page === "sync" && <SyncCenter queueItems={queueItems} pendingCount={savedCount} sync={syncPendingRecords} syncSingleItem={syncSingleItem} enqueueTestOperation={enqueueCustomOperation} clearCompleted={clearCompleted} resetDefaultQueue={resetDefaultQueue} isSyncing={isSyncing} offline={offline}/>}
         {page === "conflicts" && <Conflicts resolved={resolved} setResolved={setResolved}/>}
         {page === "history" && <HistoryPage/>}
@@ -2090,11 +2126,11 @@ function Scanner({go, startNewInspection, onOpenLiveScanner}:any){
   );
 }
 
-function BlobImagePreview({ blob, dataUrl, alt }: { blob?: Blob; dataUrl?: string; alt: string }) {
+function BlobImagePreview({ blob, dataUrl, fallbackUrl, alt }: { blob?: Blob; dataUrl?: string; fallbackUrl?: string; alt: string }) {
   const [objectUrl, setObjectUrl] = useState<string | null>(null);
 
   useEffect(() => {
-    if (blob) {
+    if (blob && blob.size > 0) {
       const url = URL.createObjectURL(blob);
       setObjectUrl(url);
       return () => {
@@ -2102,10 +2138,12 @@ function BlobImagePreview({ blob, dataUrl, alt }: { blob?: Blob; dataUrl?: strin
       };
     } else if (dataUrl) {
       setObjectUrl(dataUrl);
+    } else if (fallbackUrl) {
+      setObjectUrl(fallbackUrl);
     } else {
       setObjectUrl(null);
     }
-  }, [blob, dataUrl]);
+  }, [blob, dataUrl, fallbackUrl]);
 
   if (!objectUrl) {
     return (
@@ -2134,7 +2172,7 @@ function EvidenceLightboxModal({
   const [objectUrl, setObjectUrl] = useState<string | null>(null);
 
   useEffect(() => {
-    if (item.blob) {
+    if (item.blob && item.blob.size > 0) {
       const url = URL.createObjectURL(item.blob);
       setObjectUrl(url);
       return () => {
@@ -2142,6 +2180,8 @@ function EvidenceLightboxModal({
       };
     } else if (item.dataUrl) {
       setObjectUrl(item.dataUrl);
+    } else if (item.mongoImageUrl) {
+      setObjectUrl(item.mongoImageUrl);
     }
   }, [item]);
 
@@ -2285,10 +2325,12 @@ function Evidence({
             {items.map((ev: any) => (
               <div className="evidence-card" key={ev.id}>
                 <div className="evidence-preview-wrap" onClick={() => setLightbox(ev)}>
-                  <BlobImagePreview blob={ev.blob} dataUrl={ev.dataUrl} alt={ev.fileName || ev.description || ev.title} />
+                  <BlobImagePreview blob={ev.blob} dataUrl={ev.dataUrl} fallbackUrl={ev.mongoImageUrl} alt={ev.fileName || ev.description || ev.title} />
                   <div className="evidence-preview-overlay"><Eye size={14}/> Full Preview</div>
                   <span className={chipClass(ev.syncStatus)}>{chipLabel(ev.syncStatus)}</span>
-                  <span className="evidence-meta-pill">{ev.category || "PHOTO"}</span>
+                  <span className="evidence-meta-pill">
+                    {ev.mongoSyncStatus === "SYNCED" ? "MONGODB" : ev.category || "PHOTO"}
+                  </span>
                 </div>
                 <div className="evidence-card-content">
                   <div className="evidence-card-title">{ev.fileName || ev.description || ev.title || ev.name}</div>

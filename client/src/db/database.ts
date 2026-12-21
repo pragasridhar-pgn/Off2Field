@@ -75,6 +75,11 @@ export interface EvidenceRecord {
   dataUrl?: string;
   queueItemId?: string;
   syncedAt?: string;
+  // Optional MongoDB GridFS fields (non-indexed, backwards-compatible)
+  mongoFileId?: string;
+  mongoImageUrl?: string;
+  mongoSyncStatus?: "PENDING" | "SYNCED" | "FAILED";
+  mongoSyncedAt?: string;
 }
 
 export interface FindingRecord {

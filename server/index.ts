@@ -1,5 +1,6 @@
 import express, { type Request, type Response } from "express";
 import { createServer } from "http";
+import crypto from "crypto";
 import cors from "cors";
 import path from "path";
 import { fileURLToPath } from "url";
@@ -12,6 +13,21 @@ import {
   type EquipmentAsset,
   type GovernmentFacility,
 } from "../client/src/data/equipmentCatalog.js";
+import {
+  loadServerEnv,
+  getMongoConfig,
+  getMongoStatus,
+  isMongoConfigured,
+  pingMongoDB,
+  closeMongoDB,
+  sanitizeMongoError,
+} from "./mongodb.js";
+import {
+  createImagesRouter,
+  storeInspectionImageInGridFS,
+} from "./imagesRouter.js";
+
+loadServerEnv();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -19,6 +35,10 @@ const __dirname = path.dirname(__filename);
 // In-memory persistent server storage store for backups, sync batches, and audit logs
 const serverInspectionsStore = new Map<string, any>();
 const serverEvidenceStore = new Map<string, any>();
+const serverOtpStore = new Map<
+  string,
+  { code: string; expiresAt: number; attempts: number }
+>();
 const serverAuditLogs: Array<{
   id: string;
   timestamp: string;
@@ -69,6 +89,13 @@ export function createExpressApp() {
   // 1. Health Check & Diagnostics
   // =========================================================================
   app.get("/api/health", (_req: Request, res: Response) => {
+    const mongoStatus = getMongoStatus();
+    const mongoServiceState = mongoStatus.connected
+      ? "connected"
+      : mongoStatus.configured
+        ? "configured"
+        : "not_configured";
+
     res.json({
       status: "ok",
       application: "OFF2FIELD Industrial Inspection & Field Management",
@@ -81,6 +108,7 @@ export function createExpressApp() {
         syncGateway: "healthy",
         equipmentCatalog: "loaded",
         auditLogger: "active",
+        mongodb: mongoServiceState,
       },
       stats: {
         equipmentAssetsCount: SEED_EQUIPMENT_ASSETS.length,
@@ -89,7 +117,32 @@ export function createExpressApp() {
         backedUpInspectionsCount: serverInspectionsStore.size,
         evidenceRecordsCount: serverEvidenceStore.size,
         auditLogsCount: serverAuditLogs.length,
+        mongodbConfigured: mongoStatus.configured ? 1 : 0,
       },
+      mongodb: {
+        configured: mongoStatus.configured,
+        connected: mongoStatus.connected,
+        dbName: mongoStatus.dbName,
+        bucketName: mongoStatus.bucketName,
+      },
+    });
+  });
+
+  app.get("/api/mongodb/status", async (_req: Request, res: Response) => {
+    const status = getMongoStatus();
+    if (!status.configured) {
+      res.status(503).json({
+        ok: false,
+        ...status,
+      });
+      return;
+    }
+
+    const ping = await pingMongoDB();
+    res.status(ping.ok ? 200 : 503).json({
+      ...status,
+      ...ping,
+      connected: ping.connected,
     });
   });
 
@@ -120,6 +173,7 @@ export function createExpressApp() {
       features: {
         offlineFirstDexie: true,
         firebaseCloudSync: true,
+        mongoGridFS: true,
         phoneAuthOTP: true,
         smartThresholdValidation: true,
         qrCodeAssetScanner: true,
@@ -385,10 +439,26 @@ export function createExpressApp() {
   });
 
   // =========================================================================
-  // 8. Evidence Upload Gateway
+  // 8. Evidence Upload Gateway & MongoDB GridFS Image APIs
   // =========================================================================
-  app.post("/api/evidence/upload", (req: Request, res: Response) => {
-    const { evidenceId, inspectionId, fileName, fileType, dataUrl, description, location } = req.body;
+  app.use(
+    "/api/images",
+    createImagesRouter({
+      onAuditLog: entry => {
+        serverAuditLogs.unshift({
+          id: `AUD-IMG-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+          timestamp: new Date().toISOString(),
+          action: entry.action,
+          user: entry.user,
+          inspectionId: entry.inspectionId,
+          details: entry.details,
+        });
+      },
+    })
+  );
+
+  app.post("/api/evidence/upload", async (req: Request, res: Response) => {
+    const { evidenceId, inspectionId, fileName, fileType, dataUrl, description, location, userId, category } = req.body;
 
     if (!evidenceId || !inspectionId) {
       res.status(400).json({
@@ -399,6 +469,40 @@ export function createExpressApp() {
     }
 
     const now = new Date().toISOString();
+    let mongoFileId: string | undefined;
+    let mongoImageUrl: string | undefined;
+
+    // Mirror image bytes to MongoDB GridFS if configured and dataUrl is supplied
+    if (typeof dataUrl === "string" && dataUrl.trim() && isMongoConfigured()) {
+      try {
+        const match = dataUrl.trim().match(/^data:([^;,]+)?(;base64)?,([\s\S]*)$/);
+        const contentType = (match?.[1] || fileType || "image/jpeg").toLowerCase();
+        const isBase64 = match ? Boolean(match[2]) : true;
+        const rawPayload = match ? match[3] || "" : dataUrl.trim();
+        const buffer = isBase64
+          ? Buffer.from(rawPayload, "base64")
+          : Buffer.from(decodeURIComponent(rawPayload), "utf8");
+
+        if (buffer.length > 0) {
+          const saved = await storeInspectionImageInGridFS({
+            buffer,
+            fileName: fileName || `evidence_${evidenceId}.jpg`,
+            contentType,
+            evidenceId,
+            inspectionId,
+            userId,
+            description,
+            category,
+            location,
+          });
+          mongoFileId = saved.fileId;
+          mongoImageUrl = saved.url;
+        }
+      } catch (err) {
+        console.warn("[Evidence Upload] MongoDB GridFS mirror skipped:", sanitizeMongoError(err));
+      }
+    }
+
     const record = {
       id: evidenceId,
       inspectionId,
@@ -408,6 +512,7 @@ export function createExpressApp() {
       description: description || "",
       location: location || null,
       uploadedAt: now,
+      ...(mongoFileId ? { mongoFileId, mongoImageUrl } : {}),
     };
 
     serverEvidenceStore.set(evidenceId, record);
@@ -415,7 +520,8 @@ export function createExpressApp() {
     res.json({
       success: true,
       evidenceId,
-      downloadUrl: `/api/evidence/${evidenceId}`,
+      downloadUrl: mongoImageUrl || `/api/evidence/${evidenceId}`,
+      ...(mongoFileId ? { mongoFileId, imageUrl: mongoImageUrl, bucket: getMongoConfig().bucketName } : {}),
       syncedAt: now,
     });
   });
@@ -526,6 +632,129 @@ export function createExpressApp() {
     });
   });
 
+  // =========================================================================
+  // 8. SMS OTP Generation & Verification (Twilio / Fast2SMS Gateway)
+  // =========================================================================
+  app.post("/api/auth/send-otp", async (req: Request, res: Response) => {
+    const rawPhone = String(req.body?.phone || "").trim();
+    const digits = rawPhone.replace(/\D/g, "");
+    const localTen = digits.length >= 10 ? digits.slice(-10) : "";
+    if (localTen.length !== 10) {
+      return res.status(400).json({ error: "Valid 10-digit mobile number is required." });
+    }
+    const normalizedPhone = `+91${localTen}`;
+
+    const twilioSid = process.env.TWILIO_ACCOUNT_SID;
+    const twilioToken = process.env.TWILIO_AUTH_TOKEN;
+    const twilioFrom = process.env.TWILIO_PHONE_NUMBER;
+    const fast2smsKey = process.env.FAST2SMS_API_KEY;
+
+    if (!twilioSid && !fast2smsKey) {
+      return res.status(501).json({
+        configured: false,
+        error: "Server SMS gateway is not configured. Use Firebase Phone Auth.",
+      });
+    }
+
+    const otpCode = String(crypto.randomInt(100000, 1000000));
+    const expiresAt = Date.now() + 5 * 60 * 1000;
+    serverOtpStore.set(normalizedPhone, { code: otpCode, expiresAt, attempts: 0 });
+
+    try {
+      if (twilioSid && twilioToken && twilioFrom) {
+        const authHeader = Buffer.from(`${twilioSid}:${twilioToken}`).toString("base64");
+        const body = new URLSearchParams({
+          To: normalizedPhone,
+          From: twilioFrom,
+          Body: `OFF2FIELD: Your password reset OTP is ${otpCode}. Valid for 5 minutes.`,
+        });
+        const resp = await fetch(
+          `https://api.twilio.com/2010-04-01/Accounts/${twilioSid}/Messages.json`,
+          {
+            method: "POST",
+            headers: {
+              Authorization: `Basic ${authHeader}`,
+              "Content-Type": "application/x-www-form-urlencoded",
+            },
+            body: body.toString(),
+          }
+        );
+        if (!resp.ok) {
+          const errText = await resp.text();
+          throw new Error(`Twilio SMS failed: ${errText}`);
+        }
+      } else if (fast2smsKey) {
+        const resp = await fetch("https://www.fast2sms.com/dev/bulkV2", {
+          method: "POST",
+          headers: {
+            authorization: fast2smsKey,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            route: "otp",
+            variables_values: otpCode,
+            numbers: localTen,
+          }),
+        });
+        if (!resp.ok) {
+          const errText = await resp.text();
+          throw new Error(`Fast2SMS failed: ${errText}`);
+        }
+      }
+
+      serverAuditLogs.unshift({
+        id: `AUD-OTP-${Date.now()}`,
+        timestamp: new Date().toISOString(),
+        action: "PASSWORD_RESET_OTP_SENT",
+        user: normalizedPhone,
+        details: "Password reset OTP dispatched via SMS gateway.",
+      });
+
+      return res.json({
+        success: true,
+        phone: normalizedPhone,
+        expiresInSeconds: 300,
+      });
+    } catch (err: any) {
+      serverOtpStore.delete(normalizedPhone);
+      return res.status(502).json({
+        error: err?.message || "Failed to send SMS OTP.",
+      });
+    }
+  });
+
+  app.post("/api/auth/verify-otp", (req: Request, res: Response) => {
+    const rawPhone = String(req.body?.phone || "").trim();
+    const otp = String(req.body?.otp || "").trim();
+    const digits = rawPhone.replace(/\D/g, "");
+    const localTen = digits.length >= 10 ? digits.slice(-10) : "";
+    const normalizedPhone = `+91${localTen}`;
+
+    if (localTen.length !== 10 || !/^\d{6}$/.test(otp)) {
+      return res.status(400).json({ error: "Valid phone number and 6-digit OTP are required." });
+    }
+
+    const record = serverOtpStore.get(normalizedPhone);
+    if (!record) {
+      return res.status(400).json({ error: "No active OTP request found. Please request a new OTP." });
+    }
+    if (Date.now() > record.expiresAt) {
+      serverOtpStore.delete(normalizedPhone);
+      return res.status(400).json({ error: "OTP has expired. Please request a new OTP." });
+    }
+    if (record.attempts >= 5) {
+      serverOtpStore.delete(normalizedPhone);
+      return res.status(429).json({ error: "Too many incorrect OTP attempts. Please request a new OTP." });
+    }
+    if (record.code !== otp) {
+      record.attempts += 1;
+      return res.status(400).json({ error: "Invalid OTP. Please check the code and try again." });
+    }
+
+    serverOtpStore.delete(normalizedPhone);
+    return res.json({ verified: true, phone: normalizedPhone });
+  });
+
   return app;
 }
 
@@ -591,6 +820,32 @@ export async function startServer() {
   };
 
   await listenOnPort(defaultPort);
+
+  const mongoStatus = getMongoStatus();
+  if (mongoStatus.configured) {
+    pingMongoDB()
+      .then(result => {
+        if (result.ok) {
+          console.info(
+            `[OFF2FIELD Backend] MongoDB Atlas ready (${result.dbName}, bucket: ${result.bucketName}, ${result.latencyMs} ms)`
+          );
+        } else {
+          console.warn(`[OFF2FIELD Backend] MongoDB Atlas ping warning: ${result.error}`);
+        }
+      })
+      .catch(() => {});
+  } else {
+    console.info(`[OFF2FIELD Backend] ${mongoStatus.message}`);
+  }
+
+  const shutdown = () => {
+    closeMongoDB().finally(() => {
+      server.close(() => process.exit(0));
+    });
+  };
+  process.once("SIGINT", shutdown);
+  process.once("SIGTERM", shutdown);
+
   return server;
 }
 
