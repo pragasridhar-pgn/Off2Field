@@ -1,0 +1,13 @@
+{
+  "name": "@off2field/frontend",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "OFF2FIELD React + TypeScript + Vite + Dexie frontend module (dependencies managed at root workspace package.json)",
+  "scripts": {
+    "dev": "vite --config vite.config.ts --host",
+    "build": "vite build --config vite.config.ts",
+    "preview": "vite preview --config vite.config.ts --host",
+    "check": "tsc -p tsconfig.json --noEmit"
+  }
+}

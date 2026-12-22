@@ -1,6 +1,6 @@
 {
-  "include": ["client/src/**/*", "shared/**/*", "server/**/*"],
-  "exclude": ["node_modules", "build", "dist", "**/*.test.ts"],
+  "include": ["frontend/src/**/*", "shared/**/*", "backend/legacy-node/src/**/*"],
+  "exclude": ["node_modules", "build", "dist", "tests", "database", "backend/app", "backend/tests", "**/*.test.ts", "**/*.test.tsx"],
   "compilerOptions": {
     "incremental": true,
     "tsBuildInfoFile": "./node_modules/typescript/tsbuildinfo",
@@ -16,8 +16,9 @@
     "baseUrl": ".",
     "types": ["node", "vite/client"],
     "paths": {
-      "@/*": ["./client/src/*"],
-      "@shared/*": ["./shared/*"]
+      "@/*": ["./frontend/src/*"],
+      "@shared/*": ["./shared/*"],
+      "@backend/*": ["./backend/legacy-node/src/*"]
     }
   }
 }

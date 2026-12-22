@@ -1,0 +1,10 @@
+{
+  "extends": "./tsconfig.json",
+  "include": ["backend/legacy-node/src/**/*", "shared/**/*"],
+  "exclude": ["node_modules", "build", "dist", "frontend", "database", "backend/app", "backend/tests", "tests", "**/*.test.ts", "**/*.test.tsx"],
+  "compilerOptions": {
+    "tsBuildInfoFile": "./node_modules/typescript/tsbuildinfo.backend",
+    "lib": ["esnext"],
+    "types": ["node"]
+  }
+}

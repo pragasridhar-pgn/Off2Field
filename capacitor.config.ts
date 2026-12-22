@@ -8,6 +8,7 @@ const config: CapacitorConfig = {
     androidScheme: 'https',
   },
   android: {
+    path: 'mobile/android',
     allowMixedContent: true,
     captureInput: true,
     webContentsDebuggingEnabled: true,

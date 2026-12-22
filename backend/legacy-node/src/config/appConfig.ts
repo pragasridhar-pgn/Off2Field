@@ -1,0 +1,35 @@
+export const APP_CONFIG = {
+  appName: "OFF2FIELD",
+  appTitle: "Government Electrical Equipment Field Inspection OS",
+  applicationLabel: "OFF2FIELD Industrial Inspection & Field Management",
+  version: "2.0.0",
+  countryCode: "+91",
+  supportedRegions: [
+    "Chennai North",
+    "Tambaram South",
+    "Guindy West",
+    "Ennore Industrial Bay",
+    "Avadi Feeder",
+    "Cheyyar Solar Park",
+  ],
+  departments: [
+    "Transmission & Grid Substation",
+    "Distribution & Feeder Yard",
+    "Thermal & Hydro Generation",
+    "Renewable Power Systems",
+    "Heavy Machinery & Industrial Drives",
+  ],
+  features: {
+    offlineFirstDexie: true,
+    mongoAtlasDatabase: true,
+    mongoGridFS: true,
+    firebaseCloudSync: true, // Legacy compatibility retained until Atlas migration is verified live
+    phoneAuthOTP: true,
+    smartThresholdValidation: true,
+    qrCodeAssetScanner: true,
+    cameraEvidenceWithGPS: true,
+    pdfReportGenerator: true,
+    auditTrailLogging: true,
+    rbacAuth: true,
+  },
+} as const;

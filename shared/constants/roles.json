@@ -1,0 +1,13 @@
+{
+  "roles": [
+    "inspector",
+    "admin",
+    "Field Inspector",
+    "Supervisor",
+    "Admin",
+    "Maintenance",
+    "Viewer"
+  ],
+  "canonicalRoles": ["ADMIN", "SUPERVISOR", "INSPECTOR", "MAINTENANCE", "VIEWER"],
+  "defaultRole": "Field Inspector"
+}

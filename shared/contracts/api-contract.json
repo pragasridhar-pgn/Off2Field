@@ -1,0 +1,59 @@
+{
+  "name": "OFF2FIELD REST API Contract",
+  "version": "2.0.0",
+  "basePath": "/api",
+  "database": "OFF2FIELD",
+  "gridfsBucket": "inspectionImages",
+  "collections": [
+    "users",
+    "equipment",
+    "inspections",
+    "findings",
+    "evidenceMetadata",
+    "auditEvents"
+  ],
+  "endpoints": {
+    "health": ["GET /api/health", "GET /api/config", "GET /api/mongodb/status"],
+    "auth": [
+      "POST /api/auth/register",
+      "POST /api/auth/login",
+      "GET /api/auth/me",
+      "GET /api/auth/users",
+      "PATCH /api/auth/users/{uid}/role"
+    ],
+    "equipment": [
+      "GET /api/equipment",
+      "GET /api/equipment/{code}",
+      "POST /api/equipment",
+      "DELETE /api/equipment/{code}",
+      "GET /api/facilities",
+      "GET /api/templates",
+      "GET /api/templates/{equipmentTypeId}"
+    ],
+    "inspections": [
+      "GET /api/inspections",
+      "POST /api/inspections",
+      "GET /api/inspections/{id}",
+      "PUT /api/inspections/{id}",
+      "DELETE /api/inspections/{id}",
+      "POST /api/inspections/backup",
+      "POST /api/inspections/validate",
+      "GET /api/inspections/{id}/findings",
+      "POST /api/inspections/{id}/findings"
+    ],
+    "images": [
+      "POST /api/images/upload",
+      "GET /api/images",
+      "GET /api/images/{id}",
+      "GET /api/images/{id}/meta",
+      "DELETE /api/images/{id}",
+      "GET /api/images/evidence/{evidenceId}",
+      "DELETE /api/images/evidence/{evidenceId}",
+      "POST /api/evidence/upload",
+      "GET /api/evidence/{id}"
+    ],
+    "sync": ["GET /api/sync/status", "POST /api/sync/push"],
+    "reports": ["GET /api/reports/summary", "POST /api/reports/generate"],
+    "audit": ["GET /api/audit/logs", "POST /api/audit/log"]
+  }
+}
